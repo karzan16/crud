@@ -47,8 +47,6 @@ int histIndex = 0;
 int fireCount = 0;           // FIRE readings in a row
 
 unsigned long lastRead = 0;  // time of the last sensor reading
-unsigned long lastPress = 0; // time of the last button press
-int lastButton = HIGH;       // button was not pressed
 int buzzFreq = -1;           // tone playing now (0 = quiet)
 
 // Turn the 3 LEDs on/off in one line
@@ -126,7 +124,11 @@ void calibrateGas() {
 void loop() {
   unsigned long now = millis();
 
-  checkButton(now);
+  // Button pressed (LOW) -> stop the alarm
+  if (digitalRead(BUTTON_PIN) == LOW) {
+    fireLatched = false;            // clear the FIRE memory
+    silenced = (state != NORMAL);   // turn the buzzer off (only if an alarm is on)
+  }
 
   if (now - lastRead >= READ_EVERY) {
     lastRead = now;
@@ -227,29 +229,6 @@ void updateBuzzer(unsigned long now) {
   else {
     buzz((now % 1500) < 120 ? 1000 : 0);     // beep every 1.5 s
   }
-}
-
-// Button: silence the buzzer, or reset the alarm when it is safe again
-void checkButton(unsigned long now) {
-  int reading = digitalRead(BUTTON_PIN);
-  if (reading == LOW && lastButton == HIGH && now - lastPress > 250) {
-    lastPress = now;
-    if (fireLatched && fireCount == 0) {
-      fireLatched = false;
-      silenced = false;
-      Serial.println(">> Button: alarm RESET");
-      lastRead = 0;   // read the sensors again right now
-    }
-    else if (state != NORMAL) {
-      silenced = true;
-      Serial.println(">> Button: buzzer SILENCED");
-      lastRead = 0;
-    }
-    else {
-      Serial.println(">> Button: all OK, nothing to reset");
-    }
-  }
-  lastButton = reading;
 }
 
 // LCD line 1: readings   LCD line 2: state
