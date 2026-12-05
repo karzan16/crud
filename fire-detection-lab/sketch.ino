@@ -1,128 +1,75 @@
-// ===== Fire Detection System (easy version) =====
+// ===== Fire Detection System (simple version) =====
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
 #include <DHT.h>
 
-// ----- Which pin goes where -----
 #define GAS_PIN     A0   // MQ-2 gas sensor
 #define DHT_PIN     2    // DHT22 temperature sensor
+#define BUTTON      3    // push button (other leg to GND)
 #define GREEN_LED   5
 #define YELLOW_LED  6
 #define RED_LED     7
 #define BUZZER      8
-#define BUTTON_PIN  3    // push button: one leg to D3, other leg to GND
 
-LiquidCrystal_I2C lcd(0x27, 16, 2);   // screen: 16 columns, 2 rows
+LiquidCrystal_I2C lcd(0x27, 16, 2);
 DHT dht(DHT_PIN, DHT22);
 
-bool silenced = false;   // true after the button is pressed (buzzer quiet)
+bool silenced = false;   // true after the button is pressed
 
-// Turn the 3 LEDs on/off in one line
-void lights(int green, int yellow, int red) {
-  digitalWrite(GREEN_LED, green);
-  digitalWrite(YELLOW_LED, yellow);
-  digitalWrite(RED_LED, red);
-}
-
-// ----- Runs ONE time when the Arduino starts -----
 void setup() {
   Serial.begin(9600);
-
   pinMode(GREEN_LED, OUTPUT);
   pinMode(YELLOW_LED, OUTPUT);
   pinMode(RED_LED, OUTPUT);
   pinMode(BUZZER, OUTPUT);
-  pinMode(BUTTON_PIN, INPUT_PULLUP);   // HIGH normally, LOW while pressed
-
-  lights(HIGH, LOW, LOW);   // start with green on
-  noTone(BUZZER);
-
+  pinMode(BUTTON, INPUT_PULLUP);   // pressed = LOW
   lcd.init();
   lcd.backlight();
   dht.begin();
-
-  lcd.setCursor(0, 0);
-  lcd.print("Fire Detection");
-  lcd.setCursor(0, 1);
-  lcd.print("Starting...");
-  Serial.println("Intelligent Fire Detection System");
-  Serial.println("---------------------------------");
-  delay(1800);
-  lcd.clear();
 }
 
-// ----- Runs AGAIN and AGAIN forever -----
 void loop() {
-  // 1) Read the sensors
-  int gas = analogRead(GAS_PIN);         // number from 0 to 1023 (not ppm)
-  float temp = dht.readTemperature();    // degrees C
+  // 1) Read the sensors and the button
+  int gas = analogRead(GAS_PIN);
+  float temp = dht.readTemperature();
+  if (digitalRead(BUTTON) == LOW) silenced = true;
 
-  // 2) If the temperature sensor failed, show an error and try again
-  if (isnan(temp)) {
-    lights(LOW, HIGH, LOW);              // yellow on
+  // 2) Turn all LEDs off, then light the right one
+  digitalWrite(GREEN_LED, LOW);
+  digitalWrite(YELLOW_LED, LOW);
+  digitalWrite(RED_LED, LOW);
+
+  lcd.setCursor(0, 1);
+  if (gas >= 985 || temp >= 70) {          // FIRE
+    digitalWrite(RED_LED, HIGH);
+    if (silenced) noTone(BUZZER);
+    else tone(BUZZER, 2000);
+    lcd.print("FIRE!           ");
+  }
+  else if (gas >= 930 || temp >= 40) {     // WARNING
+    digitalWrite(YELLOW_LED, HIGH);
+    if (!silenced) tone(BUZZER, 1000, 200);
+    lcd.print("WARNING         ");
+  }
+  else {                                   // NORMAL
+    digitalWrite(GREEN_LED, HIGH);
     noTone(BUZZER);
-    lcd.setCursor(0, 0);
-    lcd.print("DHT22 READ ERROR");
-    lcd.setCursor(0, 1);
-    lcd.print("Check sensor    ");
-    Serial.println("ERROR: DHT22 reading is invalid.");
-    delay(1500);
-    return;                              // skip the rest, start loop again
+    silenced = false;
+    lcd.print("NORMAL          ");
   }
 
-  // 3) Decide: FIRE, WARNING or NORMAL
-  String status;      // word for the Serial Monitor
-  String screenText;  // text for line 2 of the LCD
-
-  if (gas >= 985 || temp >= 70 || (gas >= 960 && temp >= 55)) {
-    // FIRE: one sensor is very high, OR both are high together
-    status = "FIRE";
-    screenText = "!!! FIRE ALERT! ";
-    lights(LOW, LOW, HIGH);              // red on
-    if (silenced) noTone(BUZZER);        // button was pressed: quiet
-    else tone(BUZZER, 2000);             // loud beep that does not stop
-  }
-  else if (gas >= 930 || temp >= 40) {
-    // WARNING: one sensor is a little high
-    status = "WARNING";
-    screenText = "STATUS: WARNING ";
-    lights(LOW, HIGH, LOW);              // yellow on
-    if (!silenced) tone(BUZZER, 1000, 180);   // short beep (not after button)
-  }
-  else {
-    // NORMAL: everything is OK
-    status = "NORMAL";
-    screenText = "STATUS: NORMAL  ";
-    lights(HIGH, LOW, LOW);              // green on
-    noTone(BUZZER);                      // quiet
-    silenced = false;                    // danger is gone: button ready again
-  }
-
-  // 4) Show the readings on the LCD
+  // 3) Show the readings
   lcd.setCursor(0, 0);
   lcd.print("T:");
   lcd.print(temp, 1);
-  lcd.print((char)223);                  // the degree symbol
   lcd.print("C G:");
   lcd.print(gas);
-  lcd.print("   ");                      // clear old leftover numbers
-  lcd.setCursor(0, 1);
-  lcd.print(screenText);
+  lcd.print("   ");
 
-  // 5) Show the readings on the Serial Monitor
-  Serial.print("Gas ADC: ");
+  Serial.print("Gas: ");
   Serial.print(gas);
-  Serial.print(" | Temperature: ");
-  Serial.print(temp, 1);
-  Serial.print(" C | State: ");
-  Serial.println(status);
+  Serial.print("  Temp: ");
+  Serial.println(temp, 1);
 
-  // 6) Wait 1.5 seconds, but keep checking the button
-  for (int i = 0; i < 150; i++) {
-    if (digitalRead(BUTTON_PIN) == LOW) {   // button pressed
-      silenced = true;
-      noTone(BUZZER);                       // stop the buzzer now
-    }
-    delay(10);
-  }
+  delay(500);
 }
