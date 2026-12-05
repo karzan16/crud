@@ -167,7 +167,7 @@ select { font: 600 12px var(--body); color: var(--fg); background: var(--panel-2
     <div class="hud">
       <div class="card" id="pReadings">
         <div class="card-h"><div class="title"><span class="dot"></span>Fire Detection System</div><button class="x" data-close="pReadings" aria-label="Close readings" type="button">×</button></div>
-        <div class="sub">Arduino Uno · MQ-2 · DHT22 · LCD 16×2 I2C</div>
+        <div class="sub">Arduino Uno · MQ-2 · DHT22 · LCD 16×2 I2C · Push button</div>
         <div class="readings">
           <div class="metric"><div class="k">Temperature</div><div class="v" id="mTemp">25.0<span class="u"> °C</span></div></div>
           <div class="metric"><div class="k">Gas (A0)</div><div class="v" id="mGas">907<span class="u"> ADC</span></div></div>
@@ -187,14 +187,15 @@ select { font: 600 12px var(--body); color: var(--fg); background: var(--panel-2
         </div>
         <label for="size">Fire size <input id="size" type="range" min="0.2" max="1.2" step="0.01" value="0.7"></label>
         <div class="row">
+          <button id="btnPush" type="button" title="Hold to press the push button on D3 (or hold B)">Press button (D3)</button>
           <button id="btnSound" type="button">Sound: off</button>
           <button id="btnView" type="button">Reset view</button>
         </div>
         <label for="speed">Response speed <select id="speed"><option value="0.25" selected>Fast (4×)</option><option value="0.5">Quick (2×)</option><option value="1">Real time (1×)</option></select></label>
-        <div class="hint">Drag the fire anywhere. Point at a wire to see where it goes. Turn on “Move parts” below to drag the Uno, breadboard or LCD.</div>
+        <div class="hint">Drag the fire anywhere. Click the push button on the breadboard (or hold B) to silence or reset the alarm. Point at a wire to see where it goes. Turn on “Move parts” below to drag the Uno, breadboard or LCD.</div>
       </div>
     </div>
-    <div class="mousehelp">Left-drag: turn · Right-drag: pan · Hold Space + drag: move camera · Wheel or +/−: zoom · Double-click: focus · Drag the fire to move it</div>
+    <div class="mousehelp">Left-drag: turn · Right-drag: pan · Hold Space + drag: move camera · Wheel or +/−: zoom · Double-click: focus · Drag the fire to move it · Click the button to press it</div>
     <div class="viewbar" role="toolbar" aria-label="Camera views">
       <button type="button" data-view="home">Overview</button>
       <button type="button" data-view="front">Front</button>
@@ -260,8 +261,10 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 
-/* 1. The Arduino sketch (same as the Wokwi project, with the fixed gas limits) */
-const DEFAULT_SKETCH = `// ===== Fire Detection System (easy version) =====
+/* 1. The Arduino sketch (advanced version: calibration, smoothing, rate-of-rise, alarm latch + reset button) */
+const DEFAULT_SKETCH = `// ===== Fire Detection System (advanced version) =====
+// Parts: Arduino Uno, MQ-2 gas sensor, DHT22, LCD 16x2 I2C,
+//        3 LEDs, buzzer and a push button (reset / silence)
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
 #include <DHT.h>
@@ -269,19 +272,62 @@ const DEFAULT_SKETCH = `// ===== Fire Detection System (easy version) =====
 // ----- Which pin goes where -----
 #define GAS_PIN     A0   // MQ-2 gas sensor
 #define DHT_PIN     2    // DHT22 temperature sensor
+#define BUTTON_PIN  3    // push button: one leg to D3, other leg to GND
 #define GREEN_LED   5
 #define YELLOW_LED  6
 #define RED_LED     7
 #define BUZZER      8
 
+// ----- Settings (change these to tune the system) -----
+#define CALIBRATE_MS     5000   // time to learn clean air (use 60000 on a real MQ-2)
+#define READ_EVERY       1000   // read the sensors every 1 second
+#define SAMPLES          5      // gas readings to average
+#define HISTORY          10     // seconds of temperature history
+#define CONFIRM          2      // FIRE readings in a row before the alarm
+#define GAS_WARN_MARGIN  25     // ADC above clean air -> WARNING
+#define GAS_BOTH_MARGIN  55     // ADC above clean air (with heat) -> FIRE
+#define GAS_FIRE_MARGIN  80     // ADC above clean air -> FIRE
+#define TEMP_WARN        40     // degrees C -> WARNING
+#define TEMP_BOTH        55     // degrees C (with gas) -> FIRE
+#define TEMP_FIRE        70     // degrees C -> FIRE
+#define RISE_WARN        5      // degrees C rise in HISTORY seconds -> WARNING
+
 LiquidCrystal_I2C lcd(0x27, 16, 2);   // screen: 16 columns, 2 rows
 DHT dht(DHT_PIN, DHT22);
+
+// The 3 states the system can be in
+enum State { NORMAL, WARNING, FIRE };
+
+State state = NORMAL;        // state shown right now
+bool fireLatched = false;    // stays true after a FIRE until the button is pressed
+bool silenced = false;       // buzzer muted with the button
+bool sensorError = false;    // a sensor gave a bad reading
+
+int gasBaseline = 0;         // clean-air reading learned at startup
+int gasBuf[SAMPLES] = {0};   // last gas readings, for the average
+int gasIndex = 0;
+float tempHist[HISTORY] = {0};   // last temperatures, one per second
+int histIndex = 0;
+int fireCount = 0;           // FIRE readings in a row
+
+unsigned long lastRead = 0;  // time of the last sensor reading
+unsigned long lastPress = 0; // time of the last button press
+int lastButton = HIGH;       // button was not pressed
+int buzzFreq = -1;           // tone playing now (0 = quiet)
 
 // Turn the 3 LEDs on/off in one line
 void lights(int green, int yellow, int red) {
   digitalWrite(GREEN_LED, green);
   digitalWrite(YELLOW_LED, yellow);
   digitalWrite(RED_LED, red);
+}
+
+// Change the buzzer only when the sound really changes
+void buzz(int freq) {
+  if (freq == buzzFreq) return;
+  buzzFreq = freq;
+  if (freq == 0) noTone(BUZZER);
+  else tone(BUZZER, freq);
 }
 
 // ----- Runs ONE time when the Arduino starts -----
@@ -292,70 +338,186 @@ void setup() {
   pinMode(YELLOW_LED, OUTPUT);
   pinMode(RED_LED, OUTPUT);
   pinMode(BUZZER, OUTPUT);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);   // reads HIGH, and LOW while pressed
 
-  lights(HIGH, LOW, LOW);   // start with green on
-  noTone(BUZZER);
+  lights(LOW, HIGH, LOW);   // yellow while starting
+  buzz(0);
 
   lcd.init();
   lcd.backlight();
   dht.begin();
 
-  lcd.setCursor(0, 0);
-  lcd.print("Fire Detection");
-  lcd.setCursor(0, 1);
-  lcd.print("Starting...");
-  Serial.println("Intelligent Fire Detection System");
-  Serial.println("---------------------------------");
-  delay(1800);
+  Serial.println("Intelligent Fire Detection System (advanced)");
+  Serial.println("--------------------------------------------");
+  calibrateGas();
   lcd.clear();
 }
 
-// ----- Runs AGAIN and AGAIN forever -----
+// Learn the clean-air value of the MQ-2 (keep smoke away while starting)
+void calibrateGas() {
+  lcd.setCursor(0, 0);
+  lcd.print("Calibrating MQ-2");
+  lcd.setCursor(0, 1);
+  lcd.print("Keep air clean..");
+  Serial.println("Calibrating gas sensor in clean air...");
+
+  long sum = 0;
+  int count = 0;
+  unsigned long start = millis();
+  while (millis() - start < CALIBRATE_MS) {
+    sum += analogRead(GAS_PIN);
+    count++;
+    delay(100);
+  }
+  gasBaseline = round(sum / count);
+  gasBaseline = constrain(gasBaseline, 100, 940);   // never trust a crazy value
+
+  // fill the averages so the first readings are correct
+  for (int i = 0; i < SAMPLES; i++) {
+    gasBuf[i] = gasBaseline;
+  }
+  float t = dht.readTemperature();
+  if (isnan(t)) t = 25;
+  for (int i = 0; i < HISTORY; i++) {
+    tempHist[i] = t;
+  }
+
+  Serial.print("Clean air baseline: ");
+  Serial.println(gasBaseline);
+}
+
+// ----- Runs AGAIN and AGAIN forever (never stops with delay) -----
 void loop() {
-  // 1) Read the sensors
-  int gas = analogRead(GAS_PIN);         // number from 0 to 1023 (not ppm)
-  float temp = dht.readTemperature();    // degrees C
+  unsigned long now = millis();
 
-  // 2) If the temperature sensor failed, show an error and try again
-  if (isnan(temp)) {
-    lights(LOW, HIGH, LOW);              // yellow on
-    noTone(BUZZER);
-    lcd.setCursor(0, 0);
-    lcd.print("DHT22 READ ERROR");
-    lcd.setCursor(0, 1);
-    lcd.print("Check sensor    ");
-    Serial.println("ERROR: DHT22 reading is invalid.");
-    delay(1500);
-    return;                              // skip the rest, start loop again
+  checkButton(now);
+
+  if (now - lastRead >= READ_EVERY) {
+    lastRead = now;
+    readAndDecide();
   }
 
-  // 3) Decide: FIRE, WARNING or NORMAL
-  String status;      // word for the Serial Monitor
-  String screenText;  // text for line 2 of the LCD
+  updateBuzzer(now);
+}
 
-  if (gas >= 985 || temp >= 70 || (gas >= 960 && temp >= 55)) {
-    // FIRE: one sensor is very high, OR both are high together
-    status = "FIRE";
-    screenText = "!!! FIRE ALERT! ";
-    lights(LOW, LOW, HIGH);              // red on
-    tone(BUZZER, 2000);                  // loud beep that does not stop
+// Average of the last gas readings (removes noisy spikes)
+int averageGas(int reading) {
+  gasBuf[gasIndex] = reading;
+  gasIndex = (gasIndex + 1) % SAMPLES;
+  long sum = 0;
+  for (int i = 0; i < SAMPLES; i++) {
+    sum += gasBuf[i];
   }
-  else if (gas >= 930 || temp >= 40) {
-    // WARNING: one sensor is a little high
-    status = "WARNING";
-    screenText = "STATUS: WARNING ";
-    lights(LOW, HIGH, LOW);              // yellow on
-    tone(BUZZER, 1000, 180);             // short beep
+  return round(sum / SAMPLES);
+}
+
+// 1) Read the sensors  2) decide the state  3) show it
+void readAndDecide() {
+  int raw = analogRead(GAS_PIN);
+  float temp = dht.readTemperature();
+
+  // a) sensor checks
+  if (isnan(temp) || raw < 50) {
+    sensorError = true;
+    showSensorError(isnan(temp));
+    return;
+  }
+  sensorError = false;
+
+  // b) smooth gas and measure how fast the temperature rises
+  int gas = averageGas(raw);
+  int gasRise = gas - gasBaseline;
+  float rise = temp - tempHist[histIndex];   // change in the last HISTORY seconds
+  tempHist[histIndex] = temp;
+  histIndex = (histIndex + 1) % HISTORY;
+
+  // c) decide the level for this reading
+  State level = NORMAL;
+  String reason = "";
+  if (gasRise >= GAS_FIRE_MARGIN || temp >= TEMP_FIRE ||
+      (gasRise >= GAS_BOTH_MARGIN && temp >= TEMP_BOTH)) {
+    level = FIRE;
+    reason = "smoke+heat";
+  }
+  else if (rise >= RISE_WARN) {
+    level = WARNING;
+    reason = "fast heat rise";
+  }
+  else if (gasRise >= GAS_WARN_MARGIN || temp >= TEMP_WARN) {
+    level = WARNING;
+    reason = "high reading";
+  }
+
+  // d) FIRE must be seen CONFIRM times in a row (stops false alarms)
+  if (level == FIRE) fireCount++;
+  else fireCount = 0;
+  if (level == FIRE && fireCount < CONFIRM) {
+    level = WARNING;
+    reason = "checking fire";
+  }
+  if (fireCount >= CONFIRM) fireLatched = true;
+
+  // e) after a FIRE the alarm stays on until someone presses the button
+  if (fireLatched && level != FIRE) {
+    level = FIRE;
+    reason = "press button";
+  }
+
+  if (level != state) silenced = false;   // new danger: sound again
+  state = level;
+
+  setLights();
+  showLCD(temp, gas);
+  printSerial(temp, gas, gasRise, rise, reason);
+}
+
+// LEDs follow the state
+void setLights() {
+  switch (state) {
+    case NORMAL:  lights(HIGH, LOW, LOW); break;
+    case WARNING: lights(LOW, HIGH, LOW); break;
+    case FIRE:    lights(LOW, LOW, HIGH); break;
+  }
+}
+
+// Buzzer patterns without delay(): siren for FIRE, short beep for WARNING
+void updateBuzzer(unsigned long now) {
+  if (sensorError || silenced || state == NORMAL) {
+    buzz(0);
+  }
+  else if (state == FIRE) {
+    buzz((now % 500) < 250 ? 2000 : 1500);   // two-tone siren
   }
   else {
-    // NORMAL: everything is OK
-    status = "NORMAL";
-    screenText = "STATUS: NORMAL  ";
-    lights(HIGH, LOW, LOW);              // green on
-    noTone(BUZZER);                      // quiet
+    buzz((now % 1500) < 120 ? 1000 : 0);     // beep every 1.5 s
   }
+}
 
-  // 4) Show the readings on the LCD
+// Button: silence the buzzer, or reset the alarm when it is safe again
+void checkButton(unsigned long now) {
+  int reading = digitalRead(BUTTON_PIN);
+  if (reading == LOW && lastButton == HIGH && now - lastPress > 250) {
+    lastPress = now;
+    if (fireLatched && fireCount == 0) {
+      fireLatched = false;
+      silenced = false;
+      Serial.println(">> Button: alarm RESET");
+      lastRead = 0;   // read the sensors again right now
+    }
+    else if (state != NORMAL) {
+      silenced = true;
+      Serial.println(">> Button: buzzer SILENCED");
+      lastRead = 0;
+    }
+    else {
+      Serial.println(">> Button: all OK, nothing to reset");
+    }
+  }
+  lastButton = reading;
+}
+
+// LCD line 1: readings   LCD line 2: state
+void showLCD(float temp, int gas) {
   lcd.setCursor(0, 0);
   lcd.print("T:");
   lcd.print(temp, 1);
@@ -363,31 +525,57 @@ void loop() {
   lcd.print("C G:");
   lcd.print(gas);
   lcd.print("   ");                      // clear old leftover numbers
+
   lcd.setCursor(0, 1);
-  lcd.print(screenText);
+  if (state == FIRE && fireCount == 0) lcd.print("FIRE-PRESS RESET");
+  else if (silenced)                   lcd.print("ALARM SILENCED  ");
+  else if (state == FIRE)              lcd.print("!!! FIRE ALERT! ");
+  else if (state == WARNING)           lcd.print("STATUS: WARNING ");
+  else                                 lcd.print("STATUS: NORMAL  ");
+}
 
-  // 5) Show the readings on the Serial Monitor
-  Serial.print("Gas ADC: ");
+void showSensorError(bool dhtFailed) {
+  lights(LOW, HIGH, LOW);   // yellow on
+  lcd.setCursor(0, 0);
+  if (dhtFailed) lcd.print("DHT22 READ ERROR");
+  else           lcd.print("MQ-2 READ ERROR ");
+  lcd.setCursor(0, 1);
+  lcd.print("Check sensor    ");
+  if (dhtFailed) Serial.println("ERROR: DHT22 reading is invalid.");
+  else           Serial.println("ERROR: MQ-2 is not connected.");
+}
+
+void printSerial(float temp, int gas, int gasRise, float rise, String reason) {
+  Serial.print("Gas: ");
   Serial.print(gas);
-  Serial.print(" | Temperature: ");
+  Serial.print(" (");
+  if (gasRise >= 0) Serial.print("+");
+  Serial.print(gasRise);
+  Serial.print(") | Temp: ");
   Serial.print(temp, 1);
-  Serial.print(" C | State: ");
-  Serial.println(status);
-
-  // 6) Wait 1.5 seconds, then do it all again
-  delay(1500);
+  Serial.print(" C (rise ");
+  Serial.print(rise, 1);
+  Serial.print(") | State: ");
+  if (state == FIRE) Serial.print("FIRE");
+  else if (state == WARNING) Serial.print("WARNING");
+  else Serial.print("NORMAL");
+  if (reason != "") {
+    Serial.print(" - ");
+    Serial.print(reason);
+  }
+  Serial.println();
 }
 `;
 
 /* 2. Virtual hardware (wired like the Wokwi diagram) */
-const WIRING = { GREEN: 5, YELLOW: 6, RED: 7, BUZZER: 8, GAS: 14, DHT: 2, LCD_ADDR: 0x27 };
+const WIRING = { GREEN: 5, YELLOW: 6, RED: 7, BUZZER: 8, GAS: 14, DHT: 2, BUTTON: 3, LCD_ADDR: 0x27 };
 const hw = {
-  pins: {}, tone: null,
+  pins: {}, pull: {}, button: false, tone: null,
   lcd: { rows: [' '.repeat(16), ' '.repeat(16)], col: 0, row: 0, on: false, ok: true, dirty: true },
   serialLines: [''], temp: 25, ppm: 400, adc: 907,
 };
 function resetHW() {
-  hw.pins = {}; hw.tone = null;
+  hw.pins = {}; hw.pull = {}; hw.tone = null;
   Object.assign(hw.lcd, { rows: [' '.repeat(16), ' '.repeat(16)], col: 0, row: 0, on: false, ok: true, dirty: true });
 }
 
@@ -404,6 +592,8 @@ function ppmToAdc(ppm) {
 
 const STOP = Symbol('stop');
 let gen = 0, serialDirty = true, runStart = performance.now(), simScale = 0.25;   // 0.25 = delays run 4x faster
+let vClock = 0, vLast = performance.now();   // board time in ms: runs faster or slower with the speed setting
+function boardMillis() { const n = performance.now(); vClock += (n - vLast) / simScale; vLast = n; return Math.floor(vClock); }
 const fmt = (v, d) => (typeof v === 'number')
   ? (d !== undefined ? v.toFixed(d) : (Number.isInteger(v) ? String(v) : v.toFixed(2)))
   : String(v);
@@ -451,13 +641,15 @@ function makeApi() {
     },
     __makeLCD: lcdObj, __makeDHT: dhtObj,
     __tick: (() => { let n = 0; return () => (++n % 400 === 0 ? new Promise((res, rej) => setTimeout(() => (gen === myGen ? res() : rej(STOP)), 0)) : undefined); })(),
-    pinMode() {}, digitalWrite(p, v) { hw.pins[p] = v ? 1 : 0; },
-    digitalRead(p) { return hw.pins[p] || 0; },
+    pinMode(p, m) { if (m === 2) hw.pull[p] = 1; else delete hw.pull[p]; },
+    digitalWrite(p, v) { hw.pins[p] = v ? 1 : 0; },
+    // push button on D3 connects the pin to GND while pressed; INPUT_PULLUP makes it HIGH otherwise
+    digitalRead(p) { if (p === WIRING.BUTTON && hw.button) return 0; if (hw.pull[p]) return 1; return hw.pins[p] || 0; },
     analogRead(p) { return p === WIRING.GAS ? hw.adc : Math.floor(Math.random() * 6); },
     analogWrite(p, v) { hw.pins[p] = v > 0 ? 1 : 0; },
-    tone(p, f, d) { if (p === WIRING.BUZZER) hw.tone = { f, until: d ? performance.now() + d : Infinity }; },
+    tone(p, f, d) { if (p === WIRING.BUZZER) hw.tone = { f, until: d ? performance.now() + d * simScale : Infinity }; },
     noTone(p) { if (p === WIRING.BUZZER) hw.tone = null; },
-    millis() { return Math.floor(performance.now() - runStart); },
+    millis: boardMillis,
     isnan: Number.isNaN, isNaN: Number.isNaN, abs: Math.abs, min: Math.min, max: Math.max, round: Math.round,
     constrain: (x, a, b) => Math.min(Math.max(x, a), b),
     map: (x, a, b, c, d) => Math.trunc((x - a) * (d - c) / (b - a) + c),
@@ -558,8 +750,9 @@ function checkSketch(src) {
   for (const [, k] of clean.matchAll(/#define\s+(\w+)/g)) declared.add(k);
   for (const [, cls, name] of clean.matchAll(/\b(LiquidCrystal_I2C|DHT)\s+(\w+)\s*\(/g)) { objects[name] = cls; declared.add(name); }
   const T = [...TYPES, ...enums].join('|');
-  for (const [, name] of clean.matchAll(new RegExp(`\\b(?:${T})\\s*\\*?\\s+(\\w+)`, 'g'))) declared.add(name);
-  for (const [, rest] of clean.matchAll(new RegExp(`\\b(?:${T})\\s+\\w+[^;(]*?,([^;]*);`, 'g'))) for (const [, n] of rest.matchAll(/(?:^|,)\s*(\w+)\s*(?==|,|$)/g)) declared.add(n);
+  const cleanT = clean.replace(/\bunsigned\s+(?=(?:long|int|char)\b)/g, '');   // 'unsigned long x' declares x
+  for (const [, name] of cleanT.matchAll(new RegExp(`\\b(?:${T})\\s*\\*?\\s+(\\w+)`, 'g'))) declared.add(name);
+  for (const [, rest] of cleanT.matchAll(new RegExp(`\\b(?:${T})\\s+\\w+[^;(]*?,([^;]*);`, 'g'))) for (const [, n] of rest.matchAll(/(?:^|,)\s*(\w+)\s*(?==|,|$)/g)) declared.add(n);
   L.forEach((l, i) => {
     if (/^\s*#\s*include/.test(l)) return;
     const body = l.replace(/^\s*#define\s+\w+/, (m) => ' '.repeat(m.length));
@@ -688,7 +881,7 @@ function uploadSketch() {
 }
 async function startProgram(factory) {
   const myGen = ++gen;
-  resetHW(); hw.serialLines = ['']; serialDirty = true; runStart = performance.now();
+  resetHW(); hw.serialLines = ['']; serialDirty = true; runStart = performance.now(); vClock = 0; vLast = runStart;
   let prog;
   try { prog = factory(makeApi()); } catch (e) { return runtimeError(e); }
   running = true;
@@ -717,12 +910,12 @@ const errLine = document.getElementById('errline');
 const outEl = document.getElementById('output');
 const serialEl = document.getElementById('serial');
 const outBadge = document.getElementById('outBadge');
-const KEY = 'fire-lab-sketch-v4';
+const KEY = 'fire-lab-sketch-v5';
 let saved = null, errorLines = new Set(), debounce = null, activeTab = 'serial';
 try { saved = localStorage.getItem(KEY); } catch (e) {}
 editor.value = saved || DEFAULT_SKETCH;
 const esc = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-const TOK = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')|(^[ \t]*#\w+(?:[ \t]*<[^>\n]*>)?)|(\b0x[0-9a-fA-F]+\b|\b\d+(?:\.\d+)?f?\b)|(\b(?:void|int|float|double|bool|boolean|long|unsigned|byte|char|String|uint8_t|uint16_t|uint32_t|SystemState|LiquidCrystal_I2C|DHT)\b)|(\b(?:if|else|for|while|do|return|switch|case|break|continue|default|const|static|enum|struct|true|false)\b)|(\b(?:Serial|lcd|dht|Wire)\b)|(\b[A-Z][A-Z0-9_]+\b)|(\b[A-Za-z_]\w*(?=\s*\())/gm;
+const TOK = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')|(^[ \t]*#\w+(?:[ \t]*<[^>\n]*>)?)|(\b0x[0-9a-fA-F]+\b|\b\d+(?:\.\d+)?f?\b)|(\b(?:void|int|float|double|bool|boolean|long|unsigned|byte|char|String|uint8_t|uint16_t|uint32_t|SystemState|State|LiquidCrystal_I2C|DHT)\b)|(\b(?:if|else|for|while|do|return|switch|case|break|continue|default|const|static|enum|struct|true|false)\b)|(\b(?:Serial|lcd|dht|Wire)\b)|(\b[A-Z][A-Z0-9_]+\b)|(\b[A-Za-z_]\w*(?=\s*\())/gm;
 const CLS = ['c', 's', 'p', 'n', 't', 'k', 'o', 'm', 'f'];
 function renderHL() {
   const src = editor.value; let html = '', last = 0;
@@ -1109,6 +1302,20 @@ for (let i = 0; i < 3; i++) {
 }
 label('Buzzer · pin 8', buzzer, 1.9);
 
+// ---------- 6 mm push button across the centre channel (legs in columns 57 and 59, rows e and f) ----------
+const pushBtn = onBoard(mid(57, 59), 0);
+box(0.62, 0.36, 0.62, black, 0, 0.18, 0, pushBtn);
+box(0.66, 0.04, 0.66, metal, 0, 0.38, 0, pushBtn);
+[[-0.254, -0.508], [0.254, -0.508], [-0.254, 0.508], [0.254, 0.508]].forEach(([x, z]) => {
+  box(0.05, 0.05, Math.abs(z) - 0.2, metal, x, 0.04, z / 2 + Math.sign(z) * 0.1, pushBtn);
+  box(0.05, 0.3, 0.05, metal, x, 0.0, z, pushBtn);
+});
+const btnCapMat = std(0xd23b3b, { roughness: 0.35 });
+const btnCap = cyl(0.2, 0.3, btnCapMat, 0, 0.55, 0, pushBtn, 24);
+const btnHit = new THREE.Mesh(new THREE.CylinderGeometry(0.9, 0.9, 1.6, 16), new THREE.MeshBasicMaterial({ visible: false }));
+btnHit.position.y = 0.6; pushBtn.add(btnHit);
+label('Button · pin 3', pushBtn, 1.5);
+
 // ---------- Wires: tidy lanes from the Uno, flat jumpers on the breadboard ----------
 const wires = []; let lane = 0;
 const hex = (c) => '#' + c.toString(16).padStart(6, '0');
@@ -1193,6 +1400,8 @@ W(uno, A(0), bb, H(18, 'a'), 0x2e7dff, 'route', 'MQ-2', 'AOUT', 'A0');
 });
 W(uno, D(8), bb, H(51, 'a'), 0xff8a3d, 'route', 'Buzzer', '+', 'D8');
 W(bb, H(54, 'a'), bb, TN(54), BLK, 'jumper', 'Buzzer', '−', '− rail');
+W(uno, D(3), bb, H(57, 'a'), 0x19c3c9, 'route', 'Button', 'leg 1', 'D3 (INPUT_PULLUP)');
+W(bb, H(59, 'a'), bb, TN(59), BLK, 'jumper', 'Button', 'leg 2', '− rail');
 W(uno, ICSP_5V, lcdGroup, LCD_PIN(1), RED, 'route', 'LCD', 'VCC', '5V (ICSP)');
 W(uno, ICSP_GND, lcdGroup, LCD_PIN(0), BLK, 'route', 'LCD', 'GND', 'GND (ICSP)');
 W(uno, A(4), lcdGroup, LCD_PIN(2), 0x9c4dff, 'route', 'LCD', 'SDA', 'A4 (SDA)');
@@ -1285,9 +1494,19 @@ function pick() {
   return null;
 }
 function rebuildWiresOf(o) { for (const w of wires) if (w.a.group === o || w.b.group === o) buildWire(w); }
+function setButton(on) {
+  if (hw.button === on) return;
+  hw.button = on;
+  document.getElementById('btnPush').classList.toggle('hot', on);
+}
 renderer.domElement.addEventListener('pointerdown', (e) => {
   if (spaceDown) return;
   setNDC(e); ray.setFromCamera(ndc, camera);
+  if (!moveParts && ray.intersectObject(btnHit, false).length) {
+    setButton(true); controls.enabled = false;
+    renderer.domElement.setPointerCapture(e.pointerId);
+    return;
+  }
   const o = pick();
   if (!o || !ray.ray.intersectPlane(benchPlane, hitP)) return;
   dragObj = o;
@@ -1304,17 +1523,19 @@ renderer.domElement.addEventListener('pointermove', (e) => {
     if (dragObj === fire) fireTarget.set(x, 0, z);
     else { dragObj.position.x = x; dragObj.position.z = z; rebuildWiresOf(dragObj); }
   } else {
-    const p = pick();
+    const onBtn = !moveParts && ray.intersectObject(btnHit, false).length > 0;
+    const p = onBtn ? pushBtn : pick();
     const wh = p ? null : ray.intersectObjects(wires.map((w) => w.mesh), false)[0];
     const w = wh ? wires.find((x) => x.mesh === wh.object) : null;
     if (w !== hoverWire) { if (hoverWire) setHot(hoverWire, false); hoverWire = w; if (w) setHot(w, true); }
-    renderer.domElement.style.cursor = p ? 'grab' : w ? 'pointer' : '';
+    renderer.domElement.style.cursor = onBtn ? 'pointer' : p ? 'grab' : w ? 'pointer' : '';
     const r = host.getBoundingClientRect();
     tipEl.hidden = !(w || p);
-    if (w || p) { tipEl.textContent = w ? `${w.info.part} ${w.info.pin}  →  ${w.info.ard}` : p === fire ? 'Fire · drag to move' : `${p.userData.name} · drag to move`; tipEl.style.left = (e.clientX - r.left) + 'px'; tipEl.style.top = (e.clientY - r.top) + 'px'; }
+    if (w || p) { tipEl.textContent = w ? `${w.info.part} ${w.info.pin}  →  ${w.info.ard}` : p === pushBtn ? 'Push button (D3) · click and hold to press' : p === fire ? 'Fire · drag to move' : `${p.userData.name} · drag to move`; tipEl.style.left = (e.clientX - r.left) + 'px'; tipEl.style.top = (e.clientY - r.top) + 'px'; }
   }
 });
 const endDrag = () => {
+  if (hw.button) setButton(false);
   if (dragObj && dragObj !== fire) { dragObj.position.y = dragObj.userData.baseY; rebuildWiresOf(dragObj); }
   dragObj = null; controls.enabled = true; renderer.domElement.style.cursor = '';
 };
@@ -1416,6 +1637,14 @@ let camAnim = 0;
 document.getElementById('btnView').onclick = () => flyTo(HOME, HOME_T);
 document.getElementById('speed').onchange = (e) => { simScale = parseFloat(e.target.value); };
 
+// push button: hold the HUD button or the B key
+const btnPush = document.getElementById('btnPush');
+btnPush.addEventListener('pointerdown', (e) => { btnPush.setPointerCapture(e.pointerId); setButton(true); });
+['pointerup', 'pointercancel', 'lostpointercapture'].forEach((ev) => btnPush.addEventListener(ev, () => setButton(false)));
+window.addEventListener('keydown', (e) => { if ((e.key === 'b' || e.key === 'B') && !typing(e.target)) setButton(true); });
+window.addEventListener('keyup', (e) => { if (e.key === 'b' || e.key === 'B') setButton(false); });
+window.addEventListener('blur', () => setButton(false));
+
 // sound (WebAudio buzzer, starts from a click)
 let audio = null, osc = null, gainNode = null, soundOn = false;
 const btnSound = document.getElementById('btnSound');
@@ -1486,6 +1715,8 @@ function frame(now) {
     if (toneActive) osc.frequency.setValueAtTime(hw.tone.f, audio.currentTime);
   }
   unoLed.material.emissiveIntensity = 1.5 + Math.sin(perfT * 3) * 0.5;
+  btnCap.position.y += ((hw.button ? 0.42 : 0.55) - btnCap.position.y) * (1 - Math.exp(-dt * 30));   // cap moves down while pressed
+  btnCapMat.emissive.setHex(hw.button ? 0x661010 : 0);
   if (hw.lcd.dirty) { drawLCD(); hw.lcd.dirty = false; }
 
   hudTimer += dt;
