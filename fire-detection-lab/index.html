@@ -192,7 +192,7 @@ select { font: 600 12px var(--body); color: var(--fg); background: var(--panel-2
           <button id="btnView" type="button">Reset view</button>
         </div>
         <label for="speed">Response speed <select id="speed"><option value="0.25" selected>Fast (4×)</option><option value="0.5">Quick (2×)</option><option value="1">Real time (1×)</option></select></label>
-        <div class="hint">Drag the fire anywhere. Click the push button on the breadboard (or hold B) to silence or reset the alarm. Point at a wire to see where it goes. Turn on “Move parts” below to drag the Uno, breadboard or LCD.</div>
+        <div class="hint">Drag the fire anywhere. Click the push button on the breadboard (or hold B) to silence the buzzer. Point at a wire to see where it goes. Turn on “Move parts” below to drag the Uno, breadboard or LCD.</div>
       </div>
     </div>
     <div class="mousehelp">Left-drag: turn · Right-drag: pan · Hold Space + drag: move camera · Wheel or +/−: zoom · Double-click: focus · Drag the fire to move it · Click the button to press it</div>
@@ -261,10 +261,8 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 
-/* 1. The Arduino sketch (advanced version: calibration, smoothing, rate-of-rise, alarm latch + reset button) */
-const DEFAULT_SKETCH = `// ===== Fire Detection System (advanced version) =====
-// Parts: Arduino Uno, MQ-2 gas sensor, DHT22, LCD 16x2 I2C,
-//        3 LEDs, buzzer and a push button (reset / silence)
+/* 1. The Arduino sketch (same as the Wokwi project, with the fixed gas limits, plus a push button to silence the buzzer) */
+const DEFAULT_SKETCH = `// ===== Fire Detection System (easy version) =====
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
 #include <DHT.h>
@@ -272,60 +270,22 @@ const DEFAULT_SKETCH = `// ===== Fire Detection System (advanced version) =====
 // ----- Which pin goes where -----
 #define GAS_PIN     A0   // MQ-2 gas sensor
 #define DHT_PIN     2    // DHT22 temperature sensor
-#define BUTTON_PIN  3    // push button: one leg to D3, other leg to GND
 #define GREEN_LED   5
 #define YELLOW_LED  6
 #define RED_LED     7
 #define BUZZER      8
-
-// ----- Settings (change these to tune the system) -----
-#define CALIBRATE_MS     5000   // time to learn clean air (use 60000 on a real MQ-2)
-#define READ_EVERY       1000   // read the sensors every 1 second
-#define SAMPLES          5      // gas readings to average
-#define HISTORY          10     // seconds of temperature history
-#define CONFIRM          2      // FIRE readings in a row before the alarm
-#define GAS_WARN_MARGIN  25     // ADC above clean air -> WARNING
-#define GAS_BOTH_MARGIN  55     // ADC above clean air (with heat) -> FIRE
-#define GAS_FIRE_MARGIN  80     // ADC above clean air -> FIRE
-#define TEMP_WARN        40     // degrees C -> WARNING
-#define TEMP_BOTH        55     // degrees C (with gas) -> FIRE
-#define TEMP_FIRE        70     // degrees C -> FIRE
-#define RISE_WARN        5      // degrees C rise in HISTORY seconds -> WARNING
+#define BUTTON_PIN  3    // push button: one leg to D3, other leg to GND
 
 LiquidCrystal_I2C lcd(0x27, 16, 2);   // screen: 16 columns, 2 rows
 DHT dht(DHT_PIN, DHT22);
 
-// The 3 states the system can be in
-enum State { NORMAL, WARNING, FIRE };
-
-State state = NORMAL;        // state shown right now
-bool fireLatched = false;    // stays true after a FIRE until the button is pressed
-bool silenced = false;       // buzzer muted with the button
-bool sensorError = false;    // a sensor gave a bad reading
-
-int gasBaseline = 0;         // clean-air reading learned at startup
-int gasBuf[SAMPLES] = {0};   // last gas readings, for the average
-int gasIndex = 0;
-float tempHist[HISTORY] = {0};   // last temperatures, one per second
-int histIndex = 0;
-int fireCount = 0;           // FIRE readings in a row
-
-unsigned long lastRead = 0;  // time of the last sensor reading
-int buzzFreq = -1;           // tone playing now (0 = quiet)
+bool silenced = false;   // true after the button is pressed (buzzer quiet)
 
 // Turn the 3 LEDs on/off in one line
 void lights(int green, int yellow, int red) {
   digitalWrite(GREEN_LED, green);
   digitalWrite(YELLOW_LED, yellow);
   digitalWrite(RED_LED, red);
-}
-
-// Change the buzzer only when the sound really changes
-void buzz(int freq) {
-  if (freq == buzzFreq) return;
-  buzzFreq = freq;
-  if (freq == 0) noTone(BUZZER);
-  else tone(BUZZER, freq);
 }
 
 // ----- Runs ONE time when the Arduino starts -----
@@ -336,167 +296,73 @@ void setup() {
   pinMode(YELLOW_LED, OUTPUT);
   pinMode(RED_LED, OUTPUT);
   pinMode(BUZZER, OUTPUT);
-  pinMode(BUTTON_PIN, INPUT_PULLUP);   // reads HIGH, and LOW while pressed
+  pinMode(BUTTON_PIN, INPUT_PULLUP);   // HIGH normally, LOW while pressed
 
-  lights(LOW, HIGH, LOW);   // yellow while starting
-  buzz(0);
+  lights(HIGH, LOW, LOW);   // start with green on
+  noTone(BUZZER);
 
   lcd.init();
   lcd.backlight();
   dht.begin();
 
-  Serial.println("Intelligent Fire Detection System (advanced)");
-  Serial.println("--------------------------------------------");
-  calibrateGas();
+  lcd.setCursor(0, 0);
+  lcd.print("Fire Detection");
+  lcd.setCursor(0, 1);
+  lcd.print("Starting...");
+  Serial.println("Intelligent Fire Detection System");
+  Serial.println("---------------------------------");
+  delay(1800);
   lcd.clear();
 }
 
-// Learn the clean-air value of the MQ-2 (keep smoke away while starting)
-void calibrateGas() {
-  lcd.setCursor(0, 0);
-  lcd.print("Calibrating MQ-2");
-  lcd.setCursor(0, 1);
-  lcd.print("Keep air clean..");
-  Serial.println("Calibrating gas sensor in clean air...");
-
-  long sum = 0;
-  int count = 0;
-  unsigned long start = millis();
-  while (millis() - start < CALIBRATE_MS) {
-    sum += analogRead(GAS_PIN);
-    count++;
-    delay(100);
-  }
-  gasBaseline = round(sum / count);
-  gasBaseline = constrain(gasBaseline, 100, 940);   // never trust a crazy value
-
-  // fill the averages so the first readings are correct
-  for (int i = 0; i < SAMPLES; i++) {
-    gasBuf[i] = gasBaseline;
-  }
-  float t = dht.readTemperature();
-  if (isnan(t)) t = 25;
-  for (int i = 0; i < HISTORY; i++) {
-    tempHist[i] = t;
-  }
-
-  Serial.print("Clean air baseline: ");
-  Serial.println(gasBaseline);
-}
-
-// ----- Runs AGAIN and AGAIN forever (never stops with delay) -----
+// ----- Runs AGAIN and AGAIN forever -----
 void loop() {
-  unsigned long now = millis();
+  // 1) Read the sensors
+  int gas = analogRead(GAS_PIN);         // number from 0 to 1023 (not ppm)
+  float temp = dht.readTemperature();    // degrees C
 
-  // Button pressed (LOW) -> stop the alarm
-  if (digitalRead(BUTTON_PIN) == LOW) {
-    fireLatched = false;            // clear the FIRE memory
-    silenced = (state != NORMAL);   // turn the buzzer off (only if an alarm is on)
+  // 2) If the temperature sensor failed, show an error and try again
+  if (isnan(temp)) {
+    lights(LOW, HIGH, LOW);              // yellow on
+    noTone(BUZZER);
+    lcd.setCursor(0, 0);
+    lcd.print("DHT22 READ ERROR");
+    lcd.setCursor(0, 1);
+    lcd.print("Check sensor    ");
+    Serial.println("ERROR: DHT22 reading is invalid.");
+    delay(1500);
+    return;                              // skip the rest, start loop again
   }
 
-  if (now - lastRead >= READ_EVERY) {
-    lastRead = now;
-    readAndDecide();
+  // 3) Decide: FIRE, WARNING or NORMAL
+  String status;      // word for the Serial Monitor
+  String screenText;  // text for line 2 of the LCD
+
+  if (gas >= 985 || temp >= 70 || (gas >= 960 && temp >= 55)) {
+    // FIRE: one sensor is very high, OR both are high together
+    status = "FIRE";
+    screenText = "!!! FIRE ALERT! ";
+    lights(LOW, LOW, HIGH);              // red on
+    if (silenced) noTone(BUZZER);        // button was pressed: quiet
+    else tone(BUZZER, 2000);             // loud beep that does not stop
   }
-
-  updateBuzzer(now);
-}
-
-// Average of the last gas readings (removes noisy spikes)
-int averageGas(int reading) {
-  gasBuf[gasIndex] = reading;
-  gasIndex = (gasIndex + 1) % SAMPLES;
-  long sum = 0;
-  for (int i = 0; i < SAMPLES; i++) {
-    sum += gasBuf[i];
-  }
-  return round(sum / SAMPLES);
-}
-
-// 1) Read the sensors  2) decide the state  3) show it
-void readAndDecide() {
-  int raw = analogRead(GAS_PIN);
-  float temp = dht.readTemperature();
-
-  // a) sensor checks
-  if (isnan(temp) || raw < 50) {
-    sensorError = true;
-    showSensorError(isnan(temp));
-    return;
-  }
-  sensorError = false;
-
-  // b) smooth gas and measure how fast the temperature rises
-  int gas = averageGas(raw);
-  int gasRise = gas - gasBaseline;
-  float rise = temp - tempHist[histIndex];   // change in the last HISTORY seconds
-  tempHist[histIndex] = temp;
-  histIndex = (histIndex + 1) % HISTORY;
-
-  // c) decide the level for this reading
-  State level = NORMAL;
-  String reason = "";
-  if (gasRise >= GAS_FIRE_MARGIN || temp >= TEMP_FIRE ||
-      (gasRise >= GAS_BOTH_MARGIN && temp >= TEMP_BOTH)) {
-    level = FIRE;
-    reason = "smoke+heat";
-  }
-  else if (rise >= RISE_WARN) {
-    level = WARNING;
-    reason = "fast heat rise";
-  }
-  else if (gasRise >= GAS_WARN_MARGIN || temp >= TEMP_WARN) {
-    level = WARNING;
-    reason = "high reading";
-  }
-
-  // d) FIRE must be seen CONFIRM times in a row (stops false alarms)
-  if (level == FIRE) fireCount++;
-  else fireCount = 0;
-  if (level == FIRE && fireCount < CONFIRM) {
-    level = WARNING;
-    reason = "checking fire";
-  }
-  if (fireCount >= CONFIRM) fireLatched = true;
-
-  // e) after a FIRE the alarm stays on until someone presses the button
-  if (fireLatched && level != FIRE) {
-    level = FIRE;
-    reason = "press button";
-  }
-
-  if (level != state) silenced = false;   // new danger: sound again
-  state = level;
-
-  setLights();
-  showLCD(temp, gas);
-  printSerial(temp, gas, gasRise, rise, reason);
-}
-
-// LEDs follow the state
-void setLights() {
-  switch (state) {
-    case NORMAL:  lights(HIGH, LOW, LOW); break;
-    case WARNING: lights(LOW, HIGH, LOW); break;
-    case FIRE:    lights(LOW, LOW, HIGH); break;
-  }
-}
-
-// Buzzer patterns without delay(): siren for FIRE, short beep for WARNING
-void updateBuzzer(unsigned long now) {
-  if (sensorError || silenced || state == NORMAL) {
-    buzz(0);
-  }
-  else if (state == FIRE) {
-    buzz((now % 500) < 250 ? 2000 : 1500);   // two-tone siren
+  else if (gas >= 930 || temp >= 40) {
+    // WARNING: one sensor is a little high
+    status = "WARNING";
+    screenText = "STATUS: WARNING ";
+    lights(LOW, HIGH, LOW);              // yellow on
+    if (!silenced) tone(BUZZER, 1000, 180);   // short beep (not after button)
   }
   else {
-    buzz((now % 1500) < 120 ? 1000 : 0);     // beep every 1.5 s
+    // NORMAL: everything is OK
+    status = "NORMAL";
+    screenText = "STATUS: NORMAL  ";
+    lights(HIGH, LOW, LOW);              // green on
+    noTone(BUZZER);                      // quiet
+    silenced = false;                    // danger is gone: button ready again
   }
-}
 
-// LCD line 1: readings   LCD line 2: state
-void showLCD(float temp, int gas) {
+  // 4) Show the readings on the LCD
   lcd.setCursor(0, 0);
   lcd.print("T:");
   lcd.print(temp, 1);
@@ -504,45 +370,25 @@ void showLCD(float temp, int gas) {
   lcd.print("C G:");
   lcd.print(gas);
   lcd.print("   ");                      // clear old leftover numbers
-
   lcd.setCursor(0, 1);
-  if (state == FIRE && fireCount == 0) lcd.print("FIRE-PRESS RESET");
-  else if (silenced)                   lcd.print("ALARM SILENCED  ");
-  else if (state == FIRE)              lcd.print("!!! FIRE ALERT! ");
-  else if (state == WARNING)           lcd.print("STATUS: WARNING ");
-  else                                 lcd.print("STATUS: NORMAL  ");
-}
+  lcd.print(screenText);
 
-void showSensorError(bool dhtFailed) {
-  lights(LOW, HIGH, LOW);   // yellow on
-  lcd.setCursor(0, 0);
-  if (dhtFailed) lcd.print("DHT22 READ ERROR");
-  else           lcd.print("MQ-2 READ ERROR ");
-  lcd.setCursor(0, 1);
-  lcd.print("Check sensor    ");
-  if (dhtFailed) Serial.println("ERROR: DHT22 reading is invalid.");
-  else           Serial.println("ERROR: MQ-2 is not connected.");
-}
-
-void printSerial(float temp, int gas, int gasRise, float rise, String reason) {
-  Serial.print("Gas: ");
+  // 5) Show the readings on the Serial Monitor
+  Serial.print("Gas ADC: ");
   Serial.print(gas);
-  Serial.print(" (");
-  if (gasRise >= 0) Serial.print("+");
-  Serial.print(gasRise);
-  Serial.print(") | Temp: ");
+  Serial.print(" | Temperature: ");
   Serial.print(temp, 1);
-  Serial.print(" C (rise ");
-  Serial.print(rise, 1);
-  Serial.print(") | State: ");
-  if (state == FIRE) Serial.print("FIRE");
-  else if (state == WARNING) Serial.print("WARNING");
-  else Serial.print("NORMAL");
-  if (reason != "") {
-    Serial.print(" - ");
-    Serial.print(reason);
+  Serial.print(" C | State: ");
+  Serial.println(status);
+
+  // 6) Wait 1.5 seconds, but keep checking the button
+  for (int i = 0; i < 150; i++) {
+    if (digitalRead(BUTTON_PIN) == LOW) {   // button pressed
+      silenced = true;
+      noTone(BUZZER);                       // stop the buzzer now
+    }
+    delay(10);
   }
-  Serial.println();
 }
 `;
 
@@ -889,7 +735,7 @@ const errLine = document.getElementById('errline');
 const outEl = document.getElementById('output');
 const serialEl = document.getElementById('serial');
 const outBadge = document.getElementById('outBadge');
-const KEY = 'fire-lab-sketch-v5';
+const KEY = 'fire-lab-sketch-v6';
 let saved = null, errorLines = new Set(), debounce = null, activeTab = 'serial';
 try { saved = localStorage.getItem(KEY); } catch (e) {}
 editor.value = saved || DEFAULT_SKETCH;
